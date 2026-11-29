@@ -1015,19 +1015,29 @@ public sealed class SecurityShieldService : IDisposable
 
             if (customLines.Count > 0)
             {
+                bool blocksSecuritySites = customLines.Any(l =>
+                    l.Contains("virustotal", StringComparison.OrdinalIgnoreCase) ||
+                    l.Contains("microsoft", StringComparison.OrdinalIgnoreCase) ||
+                    l.Contains("kaspersky", StringComparison.OrdinalIgnoreCase));
+                bool looksLikeFitGirl = customLines.Any(l =>
+                    l.Contains("fitgirl", StringComparison.OrdinalIgnoreCase));
+
+                string reason = blocksSecuritySites
+                    ? "KRİTİK: Hosts dosyası antivirüs/Microsoft güvenlik sitelerini engelliyor! 'Kaldır' ile yedekli olarak sıfırlayabilirsin."
+                    : looksLikeFitGirl
+                        ? "Hosts dosyasında oyun/FitGirl kurulumunun sahte siteleri engellemek için eklediği yönlendirmeler var (zararlı değil; temizlemek istersen 'Kaldır' ile yedekli sıfırlayabilirsin)."
+                        : "Hosts dosyasında özel alan adı yönlendirmesi var ('Kaldır' ile otomatik yedek alarak Windows varsayılanına sıfırlayabilirsin).";
+
                 findings.Add(new SecurityFinding
                 {
                     Category = "Hosts Dosyası",
                     Name = $"{customLines.Count} Özel Yönlendirme",
                     Location = hostsPath,
                     TargetPath = string.Join(" | ", customLines.Take(3)),
-                    Reason = "Hosts dosyasında alan adı yönlendirmesi var (bazı zararlılar güvenlik sitelerini buradan engeller).",
-                    Severity = customLines.Any(l => l.Contains("virustotal", StringComparison.OrdinalIgnoreCase) ||
-                                                    l.Contains("microsoft", StringComparison.OrdinalIgnoreCase) ||
-                                                    l.Contains("kaspersky", StringComparison.OrdinalIgnoreCase))
-                        ? FindingSeverity.Critical
-                        : FindingSeverity.Low,
-                    CanDisableOrDelete = false
+                    Reason = reason,
+                    Severity = blocksSecuritySites ? FindingSeverity.Critical : FindingSeverity.Low,
+                    CanDisableOrDelete = true,
+                    RequiresConfirmation = true
                 });
             }
         }
@@ -1317,9 +1327,7 @@ public sealed class SecurityShieldService : IDisposable
             if ((finding.Category == "Başlangıç Klasörü" || finding.Category == "Kalıntı / Şüpheli Dosya") &&
                 File.Exists(finding.TargetPath))
             {
-                File.SetAttributes(finding.TargetPath, FileAttributes.Normal);
-                File.Delete(finding.TargetPath);
-                return true;
+                return ForceDeleteFile(finding.TargetPath);
             }
 
             if (finding.Category == "Ağ / Proxy Ayarı" && !string.IsNullOrEmpty(finding.RegistryKeyPath))
@@ -1339,6 +1347,9 @@ public sealed class SecurityShieldService : IDisposable
             if (finding.Category == "Windows Servisi" && !string.IsNullOrWhiteSpace(finding.ServiceName))
             {
                 RunProcessWait("sc.exe", $"stop \"{finding.ServiceName}\"");
+                // If backing EXE is already gone (dead orphan service), delete the leftover stub permanently
+                if (!string.IsNullOrWhiteSpace(finding.TargetPath) && !File.Exists(finding.TargetPath))
+                    return RunProcessWait("sc.exe", $"delete \"{finding.ServiceName}\"") == 0;
                 return RunProcessWait("sc.exe", $"config \"{finding.ServiceName}\" start= disabled") == 0;
             }
 
@@ -1367,11 +1378,31 @@ public sealed class SecurityShieldService : IDisposable
                 return any;
             }
 
+            if (finding.Category == "Winlogon Shell")
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", writable: true);
+                key?.SetValue("Shell", "explorer.exe", RegistryValueKind.String);
+                return true;
+            }
+
+            if (finding.Category == "Winlogon Userinit")
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", writable: true);
+                var sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                key?.SetValue("Userinit", Path.Combine(sysDir, "userinit.exe") + ",", RegistryValueKind.String);
+                return true;
+            }
+
             if (finding.Category == "Global DLL Enjeksiyonu")
             {
                 using var key = Registry.LocalMachine.OpenSubKey(finding.RegistryKeyPath, writable: true);
                 key?.SetValue("LoadAppInit_DLLs", 0, RegistryValueKind.DWord);
                 return true;
+            }
+
+            if (finding.Category == "Hosts Dosyası")
+            {
+                return ResetHostsFileSafely();
             }
 
             if (finding.Category == "Aktif RAT / Süreç Tehdidi" && finding.ProcessId > 4)
@@ -1387,6 +1418,85 @@ public sealed class SecurityShieldService : IDisposable
         }
         catch { }
         return false;
+    }
+
+    private static bool ResetHostsFileSafely()
+    {
+        var hostsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+        if (!File.Exists(hostsPath)) return false;
+
+        const string cleanDefaultHosts =
+            "# Copyright (c) 1993-2009 Microsoft Corp.\r\n" +
+            "#\r\n" +
+            "# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\r\n" +
+            "# Restored to clean Windows default by KOCHAN Sentinel (backup: hosts.kochan.bak).\r\n" +
+            "#\r\n" +
+            "# localhost name resolution is handled within DNS itself.\r\n" +
+            "#\t127.0.0.1       localhost\r\n" +
+            "#\t::1             localhost\r\n";
+
+        try
+        {
+            UnlockFilePermissions(hostsPath);
+            try
+            {
+                var backupPath = hostsPath + ".kochan.bak";
+                if (File.Exists(backupPath))
+                    File.SetAttributes(backupPath, FileAttributes.Normal);
+                File.Copy(hostsPath, backupPath, overwrite: true);
+            }
+            catch { }
+
+            File.WriteAllText(hostsPath, cleanDefaultHosts, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            RunProcessWait("ipconfig.exe", "/flushdns");
+            return true;
+        }
+        catch
+        {
+            // Second attempt after explicit ownership & Administrators SID (*S-1-5-32-544) ACL grant
+            try
+            {
+                TakeOwnershipAndGrantAdmin(hostsPath);
+                File.WriteAllText(hostsPath, cleanDefaultHosts, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                RunProcessWait("ipconfig.exe", "/flushdns");
+                return true;
+            }
+            catch { return false; }
+        }
+    }
+
+    private static bool ForceDeleteFile(string path)
+    {
+        try
+        {
+            UnlockFilePermissions(path);
+            File.Delete(path);
+            return true;
+        }
+        catch
+        {
+            try
+            {
+                TakeOwnershipAndGrantAdmin(path);
+                File.Delete(path);
+                return true;
+            }
+            catch { return false; }
+        }
+    }
+
+    private static void UnlockFilePermissions(string path)
+    {
+        try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
+        RunProcessWait("attrib.exe", $"-r -s -h \"{path}\"");
+    }
+
+    private static void TakeOwnershipAndGrantAdmin(string path)
+    {
+        RunProcessWait("takeown.exe", $"/f \"{path}\"");
+        // *S-1-5-32-544 = Well-known Administrators SID (works on Turkish 'Yöneticiler' & English Windows alike)
+        RunProcessWait("icacls.exe", $"\"{path}\" /grant *S-1-5-32-544:F");
+        UnlockFilePermissions(path);
     }
 
     private static int RunProcessWait(string exe, string args)

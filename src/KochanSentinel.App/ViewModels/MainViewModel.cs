@@ -937,8 +937,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             var names = string.Join("\n• ", sensitiveTargets.Take(5).Select(t => $"{t.Category}: {t.Name}"));
             var confirm = System.Windows.MessageBox.Show(
-                $"Seçilen öğeler sistem düzeyinde kalıcılık içeriyor:\n\n• {names}\n\n" +
-                "Servisler devre dışı bırakılacak; Defender istisnaları ve WMI/AppInit kayıtları silinecek.\nOnaylıyor musunuz?",
+                $"Seçilen öğeler sistem düzeyinde ayar/kalıcılık içeriyor:\n\n• {names}\n\n" +
+                "Servisler devre dışı bırakılacak; Defender/WMI/AppInit kayıtları silinecek; Hosts dosyası ise otomatik yedeklenip (hosts.kochan.bak) temiz Windows varsayılanına sıfırlanacaktır.\nOnaylıyor musunuz?",
                 "KOCHAN Sentinel — Güvenli Sistem Müdahalesi",
                 System.Windows.MessageBoxButton.YesNo,
                 System.Windows.MessageBoxImage.Warning);
@@ -1178,6 +1178,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void QuarantineSelectedFinding()
     {
         var target = SelectedFinding;
+        if (target?.Category == "Hosts Dosyası")
+        {
+            StatusBanner = "Windows hosts sistem dosyası karantinaya alınamaz — yönlendirmeleri yedekli sıfırlamak için 'Kaldır' butonunu kullanın.";
+            ShowToast("Hosts Dosyası", StatusBanner, FindingSeverity.Info);
+            return;
+        }
         if (target == null || string.IsNullOrWhiteSpace(target.TargetPath) || !File.Exists(target.TargetPath))
         {
             StatusBanner = "Karantinaya almak için diskte var olan bir dosya seçin.";
